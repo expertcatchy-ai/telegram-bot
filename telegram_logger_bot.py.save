@@ -1,0 +1,430 @@
+import logging
+import threading
+import gspread
+from datetime import datetime, date, time as dtime, timedelta
+from typing import Optional
+import pytz
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters
+
+# === CONFIG ===
+BOT_TOKEN = "8366267066:AAHHyaCt7tHKDmy4VM13zfvOG4CrKYr6w2o"
+SHEET_NAME = "TIMELOGS"
+TIMEZONE = pytz.timezone("Asia/Manila")
+SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
+CREDS = Credentials.from_service_account_file("service_account.json", scopes=SCOPES)
+gc = gspread.authorize(CREDS)
+
+# Try to open or create
+try:
+    sh = gc.open(SHEET_NAME)
+    logging.info(f"✅ Opened existing sheet: {SHEET_NAME}")
+except gspread.SpreadsheetNotFound:
+    logging.warning(f"⚠️ Sheet '{SHEET_NAME}' not found. Creating new one.")
+    sh = gc.create(SHEET_NAME)
+    sh.share(CREDS.service_account_email, perm_type="user", role="writer")
+    logging.info(f"✅ Created new sheet '{SHEET_NAME}'")
+
+# Create or open current month worksheet
+month_name = datetime.now().strftime("%B")
+try:
+    sheet = sh.worksheet(month_name)
+    logging.info(f"✅ Found existing worksheet: {month_name}")
+except gspread.WorksheetNotFound:
+    logging.warning(f"⚠️ Worksheet '{month_name}' not found. Creating...")
+    sheet = sh.add_worksheet(title=month_name, rows="100", cols="20")
+    sheet.update("A1:D1", [["Date", "navisports7", "jennysports7", "Viksports"]])
+    logging.info(f"✅ Created worksheet '{month_name}'")
+
+
+# Ensure monthly worksheets exist and named properly
+def current_month_name(dt=None):
+    """Return the current month name (e.g. 'October')."""
+    if dt is None:
+        dt = datetime.now()
+    return dt.strftime("%B")
+
+
+def ensure_month_worksheets(dt: Optional[date] = None):
+    month = current_month_name(dt)
+    # Logs sheet (monthly)
+    try:
+        logs_ws = sh.worksheet(month)
+    except gspread.exceptions.WorksheetNotFound:
+        # create with Date + employee columns
+        logs_ws = sh.add_worksheet(title=month, rows="1000", cols=str(1 + len(EMPLOYEES)))
+        header = ["Date"] + [f"@{u}" for u in EMPLOYEES]
+        logs_ws.append_row(header)
+        logger.info("Created worksheet %s with header %s", month, header)
+    # Sessions sheet for the same month
+    sess_title = f"Sessions - {month}"
+    try:
+        sess_ws = sh.worksheet(sess_title)
+    except gspread.exceptions.WorksheetNotFound:
+        sess_ws = sh.add_worksheet(title=sess_title, rows="1000", cols="10")
+        sess_ws.append_row(["username", "date", "start_iso", "on_break_since_iso", "total_break_seconds", "end_iso"])
+        logger.info("Created sessions worksheet %s", sess_title)
+    return logs_ws, sess_ws
+
+logs_ws, sess_ws = ensure_month_worksheets()
+
+# ---------------- Sheets helpers ----------------
+def month_sheet_and_session_sheet_for_date(dt: date):
+    month = dt.strftime("%B %Y")
+    try:
+        logs = sh.worksheet(month)
+    except gspread.exceptions.WorksheetNotFound:
+        logs, _ = ensure_month_worksheets(dt)
+        logs = sh.worksheet(month)
+    sess_title = f"Sessions - {month}"
+    try:
+        sess = sh.worksheet(sess_title)
+    except gspread.exceptions.WorksheetNotFound:
+        _, sess = ensure_month_worksheets(dt)
+        sess = sh.worksheet(sess_title)
+    return logs, sess
+
+def find_or_create_date_row_ws(ws, target_date: date) -> int:
+    date_str = target_date.isoformat()
+    col_a = ws.col_values(1)
+    for idx, val in enumerate(col_a[1:], start=2):
+        if val == date_str:
+            return idx
+    ws.append_row([date_str])
+    return len(col_a) + 1
+
+def employee_column_index(ws, username: str) -> int:
+    header = ws.row_values(1)
+    uname = f"@{username}" if not username.startswith("@") else username
+    if uname in header:
+        return header.index(uname) + 1
+    # If header missing (shouldn't), append at end
+    col_idx = len(header) + 1
+    ws.update_cell(1, col_idx, uname)
+    return col_idx
+
+def upsert_session_row(sess_ws, username: str, target_date: date, start_iso=None, on_break_since_iso=None, total_break_seconds=None, end_iso=None):
+    records = sess_ws.get_all_records()
+    for i, r in enumerate(records, start=2):
+        if r.get("username") == username and r.get("date") == target_date.isoformat():
+            row_idx = i
+            # update cells per column positions used earlier
+            if start_iso is not None:
+                sess_ws.update_cell(row_idx, 3, start_iso)
+            if on_break_since_iso is not None:
+                sess_ws.update_cell(row_idx, 4, on_break_since_iso)
+            if total_break_seconds is not None:
+                sess_ws.update_cell(row_idx, 5, str(int(total_break_seconds)))
+            if end_iso is not None:
+                sess_ws.update_cell(row_idx, 6, end_iso)
+            return
+    # not found -> append
+    sess_ws.append_row([username, target_date.isoformat(), start_iso or "", on_break_since_iso or "", str(int(total_break_seconds or 0)), end_iso or ""])
+
+def read_session(sess_ws, username: str, target_date: date):
+    records = sess_ws.get_all_records()
+    for r in records:
+        if r.get("username") == username and r.get("date") == target_date.isoformat():
+            return r
+    return None
+
+def parse_iso(s: str):
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+def now_manila():
+    return datetime.now(TIMEZONE)
+
+def format_12h(dt: datetime) -> str:
+    return dt.astimezone(TIMEZONE).strftime("%I:%M %p")
+
+def seconds_to_hms(seconds: float):
+    seconds = int(seconds)
+    hrs = seconds // 3600
+    mins = (seconds % 3600) // 60
+    secs = seconds % 60
+    return hrs, mins, secs
+
+# ============ Business logic ============
+def compute_net_seconds(start_dt: datetime, end_dt: datetime, total_break_seconds: float):
+    total = (end_dt - start_dt).total_seconds()
+    deducted = min(total_break_seconds or 0, MAX_BREAK_SECONDS_TO_DEDUCT)
+    net = total - deducted
+    return max(0.0, net)
+
+def determine_status_with_rules(start_iso, end_iso, total_break_seconds):
+    had_start = bool(start_iso)
+    had_end = bool(end_iso)
+    # No logs at all
+    if not had_start and not had_end:
+        return "Absent"
+    # If missing one trigger -> Late
+    if not had_start or not had_end:
+        return "Late"
+    # Both present: compute net seconds
+    start_dt = parse_iso(start_iso)
+    end_dt = parse_iso(end_iso)
+    if not start_dt or not end_dt:
+        return "Late"
+    # rule: if /work (start) after 12:00 PM Manila -> Late
+    noon_dt = start_dt.astimezone(TIMEZONE).replace(hour=12, minute=0, second=0, microsecond=0)
+    if start_dt.astimezone(TIMEZONE) > noon_dt:
+        return "Late"
+    net_seconds = compute_net_seconds(start_dt, end_dt, float(total_break_seconds or 0))
+    net_hours = net_seconds / 3600.0
+    # Overwork (>10 hours) => Late
+    if net_hours > 10:
+        return "Late"
+    if net_hours >= REQUIRED_NET_HOURS:
+        return "Completed"
+    return "Late"
+
+# ============ Command handlers ============
+def _username_from_update(update: Update):
+    u = update.effective_user
+    uname = u.username if u.username else (u.first_name or str(u.id))
+    return uname
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "Commands:\n"
+        "/work - start work\n"
+        "/break - start break\n"
+        "/back - end break\n"
+        "/offwork - end work & compute status\n"
+        "/status - show today's times\n"
+        "/summary - show last 7 days (for all users)\n"
+        "/dailycheck - run daily sweep (admin/manual)\n"
+        "/help - this message"
+    )
+    await update.message.reply_text(text)
+
+async def cmd_work(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uname = _username_from_update(update)
+    today = now_manila().date()
+    logs_ws, sess_ws = month_sheet_and_session_sheet_for_date(today)
+    row = read_session(sess_ws, uname, today)
+    if row and row.get("start_iso"):
+        start_dt = parse_iso(row.get("start_iso"))
+        await update.message.reply_text(f"✅ You already started at {format_12h(start_dt)}.")
+        return
+    start_dt = now_manila()
+    upsert_session_row(sess_ws, uname, today, start_iso=start_dt.isoformat())
+    await update.message.reply_text(f"✅ Work started at {format_12h(start_dt)}.")
+
+async def cmd_break(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uname = _username_from_update(update)
+    today = now_manila().date()
+    logs_ws, sess_ws = month_sheet_and_session_sheet_for_date(today)
+    row = read_session(sess_ws, uname, today)
+    now_dt = now_manila()
+    if row and row.get("on_break_since_iso"):
+        ob = parse_iso(row.get("on_break_since_iso"))
+        await update.message.reply_text(f"⚠️ You are already on break since {format_12h(ob)}. Use /back to end.")
+        return
+    if row:
+        upsert_session_row(sess_ws, uname, today, on_break_since_iso=now_dt.isoformat())
+    else:
+        upsert_session_row(sess_ws, uname, today, on_break_since_iso=now_dt.isoformat(), total_break_seconds=0)
+    await update.message.reply_text(f"☕ Break started at {format_12h(now_dt)}. Use /back when you return.")
+
+async def cmd_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uname = _username_from_update(update)
+    today = now_manila().date()
+    logs_ws, sess_ws = month_sheet_and_session_sheet_for_date(today)
+    row = read_session(sess_ws, uname, today)
+    now_dt = now_manila()
+    if not row or not row.get("on_break_since_iso"):
+        await update.message.reply_text("❌ You are not currently on a break.")
+        return
+    ob = parse_iso(row.get("on_break_since_iso"))
+    prev = float(row.get("total_break_seconds") or 0)
+    delta = (now_dt - ob).total_seconds()
+    new_total = prev + delta
+    upsert_session_row(sess_ws, uname, today, on_break_since_iso="", total_break_seconds=new_total)
+    hrs, mins, _ = seconds_to_hms(new_total)
+    await update.message.reply_text(f"✅ Break ended at {format_12h(now_dt)}. Total break today: {hrs}h {mins}m.")
+
+async def cmd_offwork(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uname = _username_from_update(update)
+    today = now_manila().date()
+    logs_ws, sess_ws = month_sheet_and_session_sheet_for_date(today)
+    row = read_session(sess_ws, uname, today)
+    now_dt = now_manila()
+
+    # If on break, close it now
+    if row and row.get("on_break_since_iso"):
+        ob = parse_iso(row.get("on_break_since_iso"))
+        prev = float(row.get("total_break_seconds") or 0)
+        delta = (now_dt - ob).total_seconds()
+        new_total = prev + delta
+        upsert_session_row(sess_ws, uname, today, on_break_since_iso="", total_break_seconds=new_total)
+        row = read_session(sess_ws, uname, today)
+
+    if not row:
+        upsert_session_row(sess_ws, uname, today, end_iso=now_dt.isoformat(), total_break_seconds=0)
+        row = read_session(sess_ws, uname, today)
+    else:
+        upsert_session_row(sess_ws, uname, today, end_iso=now_dt.isoformat())
+
+    start_iso = row.get("start_iso") or ""
+    end_iso = now_dt.isoformat()
+    total_break_seconds = float(row.get("total_break_seconds") or 0)
+
+    status = determine_status_with_rules(start_iso, end_iso, total_break_seconds)
+
+    # Write status to monthly Logs sheet under this user's column (overwrite)
+    logs_ws_for_day, _ = month_sheet_and_session_sheet_for_date(today)
+    row_idx = find_or_create_date_row_ws(logs_ws_for_day, today)
+    col_idx = employee_column_index(logs_ws_for_day, uname)
+    logs_ws_for_day.update_cell(row_idx, col_idx, status)
+
+    # Reply to user with friendly message
+    if status == "Completed":
+        await update.message.reply_text(f"✅ Nice work! You worked and are marked Completed today.")
+    elif status == "Late":
+        await update.message.reply_text(f"⚠️ You're marked as Late today.")
+    elif status == "Absent":
+        await update.message.reply_text(f"❌ No logs found; you're marked Absent today.")
+    else:
+        await update.message.reply_text(f"Status: {status}")
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uname = _username_from_update(update)
+    today = now_manila().date()
+    logs_ws, sess_ws = month_sheet_and_session_sheet_for_date(today)
+    row = read_session(sess_ws, uname, today)
+    if not row:
+        await update.message.reply_text("No logs found for today.")
+        return
+    start_iso = row.get("start_iso") or ""
+    on_break_iso = row.get("on_break_since_iso") or ""
+    total_break_seconds = float(row.get("total_break_seconds") or 0)
+    end_iso = row.get("end_iso") or ""
+
+    lines = []
+    lines.append(f"User: @{uname}")
+    lines.append(f"Date: {today.isoformat()}")
+    lines.append("Start: " + (format_12h(parse_iso(start_iso)) if start_iso else "—"))
+    if on_break_iso:
+        lines.append("On Break Since: " + format_12h(parse_iso(on_break_iso)))
+    else:
+        lines.append("Total Breaks Today: " + f"{int(total_break_seconds//60)} minutes")
+    lines.append("End: " + (format_12h(parse_iso(end_iso)) if end_iso else "—"))
+
+    # provisional net
+    if start_iso and end_iso:
+        net = compute_net_seconds(parse_iso(start_iso), parse_iso(end_iso), total_break_seconds)
+        hrs, mins, _ = seconds_to_hms(net)
+        lines.append(f"Net worked: {hrs}h {mins}m")
+    elif start_iso and not end_iso:
+        net = compute_net_seconds(parse_iso(start_iso), now_manila(), total_break_seconds)
+        hrs, mins, _ = seconds_to_hms(net)
+        lines.append(f"Net so far (ongoing): {hrs}h {mins}m")
+    await update.message.reply_text("\n".join(lines))
+
+async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # last 7 days for all users (from monthly logs)
+    today = now_manila().date()
+    logs_ws, _ = month_sheet_and_session_sheet_for_date(today)
+    header = logs_ws.row_values(1)
+    lines = []
+    for i in range(6, -1, -1):
+        d = today - timedelta(days=i)
+        row_idx = None
+        col_a = logs_ws.col_values(1)
+        for idx, val in enumerate(col_a[1:], start=2):
+            if val == d.isoformat():
+                row_idx = idx
+                break
+        if not row_idx:
+            lines.append(f"{d.isoformat()}: No logs")
+            continue
+        row_parts = []
+        for col_idx, uname in enumerate(header[1:], start=2):
+            val = logs_ws.cell(row_idx, col_idx).value or "—"
+            row_parts.append(f"{uname}:{val}")
+        lines.append(f"{d.isoformat()} — " + ", ".join(row_parts))
+    await update.message.reply_text("\n".join(lines[:4000]))
+
+# Daily sweep
+def run_daily_sweep_manual():
+    today = now_manila().date()
+    logs_ws, sess_ws = month_sheet_and_session_sheet_for_date(today)
+    header = logs_ws.row_values(1)
+    # ensure employees header consistent
+    expected_headers = ["Date"] + [f"@{u}" for u in EMPLOYEES]
+    if header[: len(expected_headers)] != expected_headers:
+        # rewrite header to be exactly as expected
+        for idx, h in enumerate(expected_headers, start=1):
+            logs_ws.update_cell(1, idx, h)
+
+    for u in EMPLOYEES:
+        uname = u
+        row = read_session(sess_ws, uname, today)
+        if not row:
+            # no session -> absent
+            row_idx = find_or_create_date_row_ws(logs_ws, today)
+            col_idx = employee_column_index(logs_ws, uname)
+            logs_ws.update_cell(row_idx, col_idx, "Absent")
+            continue
+        # if on break, close it at 23:59:59
+        if row.get("on_break_since_iso"):
+            on_break_since = parse_iso(row.get("on_break_since_iso"))
+            prev = float(row.get("total_break_seconds") or 0)
+            midnight_dt = datetime.combine(today, dtime(23,59,59)).replace(tzinfo=TIMEZONE)
+            delta = max(0, (midnight_dt - on_break_since).total_seconds())
+            new_total = prev + delta
+            upsert_session_row(sess_ws, uname, today, on_break_since_iso="", total_break_seconds=new_total)
+            row = read_session(sess_ws, uname, today)
+        start_iso = row.get("start_iso") or ""
+        end_iso = row.get("end_iso") or ""
+        total_break_seconds = row.get("total_break_seconds") or 0
+        status = determine_status_with_rules(start_iso, end_iso, total_break_seconds)
+        row_idx = find_or_create_date_row_ws(logs_ws, today)
+        col_idx = employee_column_index(logs_ws, uname)
+        logs_ws.update_cell(row_idx, col_idx, status)
+    logger.info("Daily sweep done for %s", today.isoformat())
+
+def schedule_midnight():
+    if not AUTO_DAILY_SWEEP:
+        return
+    now = now_manila()
+    tomorrow = now.date() + timedelta(days=1)
+    next_midnight = datetime.combine(tomorrow, dtime(0,0,0)).replace(tzinfo=TIMEZONE)
+    delay = (next_midnight - now).total_seconds()
+    logger.info("Scheduling daily sweep in %s seconds", int(delay))
+    def _run():
+        try:
+            run_daily_sweep_manual()
+        except Exception as e:
+            logger.exception("Daily sweep error: %s", e)
+        schedule_midnight()
+    t = threading.Timer(delay, _run)
+    t.daemon = True
+    t.start()
+
+async def cmd_dailycheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    run_daily_sweep_manual()
+    await update.message.reply_text("✅ Daily check completed.")
+
+def main():
+    schedule_midnight()
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler(["help", "start"], cmd_help))
+    app.add_handler(CommandHandler("work", cmd_work))
+    app.add_handler(CommandHandler("break", cmd_break))
+    app.add_handler(CommandHandler("back", cmd_back))
+    app.add_handler(CommandHandler("offwork", cmd_offwork))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("summary", cmd_summary))
+    app.add_handler(CommandHandler("dailycheck", cmd_dailycheck))
+
+    logger.info("Bot starting...")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
